@@ -1069,6 +1069,13 @@ mod tests {
 
     #[test]
     fn real_playback_reaches_end_when_output_exists() {
+        // This is the only test that opens a real audio output device. It is
+        // opt-in so headless CI machines without sound hardware never fail;
+        // run it with RICOCHET_RUN_AUDIO_TESTS=1 on a desktop.
+        if std::env::var_os("RICOCHET_RUN_AUDIO_TESTS").is_none() {
+            eprintln!("skipping real playback test: set RICOCHET_RUN_AUDIO_TESTS=1 to enable");
+            return;
+        }
         if !output_available() {
             eprintln!("skipping real playback test: no system output device");
             return;
