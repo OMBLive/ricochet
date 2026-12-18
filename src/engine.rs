@@ -1047,7 +1047,7 @@ mod tests {
             effect: EffectKind::SlapbackEcho,
             effect_amount: 1.0,
             bypass_effect: false,
-            limiter: true,
+            ..Default::default()
         }));
         engine.send(EngineCommand::Start {
             id: "take-1".into(),

@@ -8,7 +8,7 @@
 use crate::model::{frame_bytes, frames_for_duration};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -595,6 +595,170 @@ pub fn load_take(entry: &DraftEntry, mut progress: impl FnMut(f32)) -> io::Resul
     })
 }
 
+/// Load metadata, waveform peaks and peak level for an edited draft directory.
+pub fn load_take_from_dir(dir: &Path) -> io::Result<Take> {
+    let manifest = read_manifest(dir)?;
+    if manifest.version != MANIFEST_VERSION
+        || manifest.sample_rate == 0
+        || manifest.channels == 0
+        || manifest.channels > 2
+        || manifest.committed_frames == 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "draft manifest has an unsupported format or no frames",
+        ));
+    }
+    let fb = frame_bytes(manifest.channels) as u64;
+    let file_len = fs::metadata(take_path(dir))?.len();
+    let frames = manifest.committed_frames.min(file_len / fb.max(1));
+    if frames == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "draft has no audio",
+        ));
+    }
+    let entry = DraftEntry {
+        frames,
+        bytes: frames * fb,
+        saved_to: None,
+        dir: dir.to_path_buf(),
+        manifest,
+    };
+    load_take(&entry, |_| {})
+}
+
+/// Guard against malformed keep ranges before touching any files.
+fn validate_keep_ranges(total_frames: u64, keep_ranges: &[(u64, u64)]) -> io::Result<u64> {
+    let mut prev_end = 0u64;
+    let mut new_frames = 0u64;
+    for &(start, end) in keep_ranges {
+        if start >= end || end > total_frames || start < prev_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid edit range",
+            ));
+        }
+        prev_end = end;
+        new_frames = new_frames
+            .checked_add(end - start)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "edit result too large"))?;
+    }
+    if new_frames == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an edit cannot remove every frame",
+        ));
+    }
+    Ok(new_frames)
+}
+
+/// Non-destructive-to-the-user spool edit: write a new `take.pcm` containing
+/// only the sorted, non-overlapping `keep_ranges` (in frames). The previous
+/// spool is preserved as `take.undo.pcm` (hard link where possible) for one
+/// level of undo, and the manifest is advanced atomically.
+///
+/// If anything fails before the manifest commit, the old spool remains in
+/// place. Returns the new frame count.
+pub fn rewrite_spool_ranges(
+    dir: &Path,
+    total_frames: u64,
+    channels: u16,
+    keep_ranges: &[(u64, u64)],
+) -> io::Result<u64> {
+    let new_frames = validate_keep_ranges(total_frames, keep_ranges)?;
+    let src = take_path(dir);
+    let undo = dir.join("take.undo.pcm");
+    let tmp = dir.join(format!(".take.edit-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let fb = frame_bytes(channels) as u64;
+
+    let copy_result = (|| -> io::Result<()> {
+        let mut reader = BufReader::with_capacity(64 * 1024, File::open(&src)?);
+        let mut writer = BufWriter::with_capacity(64 * 1024, open_private_file(&tmp)?);
+        let mut buf = vec![0u8; 64 * 1024];
+        for &(start, end) in keep_ranges {
+            reader.seek(SeekFrom::Start(start * fb))?;
+            let mut remaining = (end - start) * fb;
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                reader.read_exact(&mut buf[..want])?;
+                writer.write_all(&buf[..want])?;
+                remaining -= want as u64;
+            }
+        }
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = copy_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    // Keep the previous spool as a one-level undo copy. A hard link is O(1)
+    // and same-filesystem; fall back to a copy on filesystems without links.
+    let _ = fs::remove_file(&undo);
+    if fs::hard_link(&src, &undo).is_err() {
+        if let Err(e) = fs::copy(&src, &undo) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, &src) {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&undo);
+        return Err(e);
+    }
+    sync_parent(dir);
+
+    let mut manifest = match read_manifest(dir) {
+        Ok(m) => m,
+        Err(e) => {
+            // Roll back to the previous spool; the old manifest is still valid.
+            let _ = fs::rename(&undo, &src);
+            sync_parent(dir);
+            return Err(e);
+        }
+    };
+    manifest.committed_frames = new_frames;
+    manifest.complete = true;
+    manifest.saved_to = None;
+    if let Err(e) = write_manifest(dir, &manifest) {
+        // The old manifest still describes the previous frame count; restore it.
+        let _ = fs::rename(&undo, &src);
+        sync_parent(dir);
+        return Err(e);
+    }
+    Ok(new_frames)
+}
+
+/// Undo the most recent spool edit by moving `take.undo.pcm` back into place
+/// and restoring `old_frames` in the manifest.
+pub fn undo_spool_edit(dir: &Path, old_frames: u64) -> io::Result<()> {
+    let src = take_path(dir);
+    let undo = dir.join("take.undo.pcm");
+    if !undo.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no undo copy is available",
+        ));
+    }
+    let mut manifest = read_manifest(dir)?;
+    let current_frames = manifest.committed_frames;
+    manifest.committed_frames = old_frames;
+    manifest.complete = true;
+    manifest.saved_to = None;
+    write_manifest(dir, &manifest)?;
+    if let Err(e) = fs::rename(&undo, &src) {
+        manifest.committed_frames = current_frames;
+        let _ = write_manifest(dir, &manifest);
+        return Err(e);
+    }
+    sync_parent(dir);
+    Ok(())
+}
+
 /// Remove a draft directory. Errors are reported to the caller.
 pub fn delete_draft(dir: &Path) -> io::Result<()> {
     if dir.exists() {
@@ -762,6 +926,91 @@ mod tests {
         );
         assert!(take.peak_abs > 0.4);
         let _ = dir;
+    }
+
+    #[test]
+    fn spool_edit_cuts_and_trims_with_undo() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let mut w =
+            SpoolWriter::create(&root, "edit-test", 48_000, 1, 0.0, "none", 0.5, true).unwrap();
+        let dir = w.dir().to_path_buf();
+        let frames = 1000usize;
+        let data: Vec<f32> = (0..frames).map(|i| i as f32).collect();
+        w.write_frames(&data, frames).unwrap();
+        w.finish().unwrap();
+
+        // Cut frames 100..500, keeping [0,100) and [500,1000).
+        let new_frames = rewrite_spool_ranges(&dir, 1000, 1, &[(0, 100), (500, 1000)]).unwrap();
+        assert_eq!(new_frames, 600);
+        let bytes = fs::read(take_path(&dir)).unwrap();
+        let values: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(values.len(), 600);
+        assert_eq!(values[0], 0.0);
+        assert_eq!(values[99], 99.0);
+        assert_eq!(values[100], 500.0);
+        assert_eq!(values[599], 999.0);
+        let take = load_take_from_dir(&dir).unwrap();
+        assert_eq!(take.frames, 600);
+        assert!(
+            take.peaks
+                .iter()
+                .any(|&(lo, hi)| lo <= 500.0 && hi >= 999.0)
+        );
+        assert_eq!(read_manifest(&dir).unwrap().committed_frames, 600);
+
+        // Undo restores the full spool and manifest.
+        undo_spool_edit(&dir, 1000).unwrap();
+        assert_eq!(load_take_from_dir(&dir).unwrap().frames, 1000);
+        let bytes = fs::read(take_path(&dir)).unwrap();
+        let last = f32::from_le_bytes(bytes[frames * 4 - 4..].try_into().unwrap());
+        assert_eq!(last, 999.0);
+
+        // Trim to [200, 400).
+        let n = rewrite_spool_ranges(&dir, 1000, 1, &[(200, 400)]).unwrap();
+        assert_eq!(n, 200);
+        let bytes = fs::read(take_path(&dir)).unwrap();
+        let vals: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals[0], 200.0);
+        assert_eq!(vals[199], 399.0);
+        // A second undo is available for the latest edit.
+        undo_spool_edit(&dir, 1000).unwrap();
+        assert_eq!(load_take_from_dir(&dir).unwrap().frames, 1000);
+        // Undo copy is consumed; a second undo fails cleanly.
+        assert!(undo_spool_edit(&dir, 600).is_err());
+    }
+
+    #[test]
+    fn invalid_edit_ranges_are_rejected_without_touching_the_spool() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let mut w =
+            SpoolWriter::create(&root, "edit-bad", 48_000, 2, 0.0, "none", 0.5, true).unwrap();
+        let dir = w.dir().to_path_buf();
+        write_test_frames(&mut w, 100, 2);
+        w.commit(false).unwrap();
+        let before = fs::read(take_path(&dir)).unwrap();
+        for bad in [
+            vec![],
+            vec![(60, 40)],
+            vec![(10, 20), (5, 30)],
+            vec![(0, 101)],
+            vec![(0, 50), (40, 100)],
+        ] {
+            assert!(
+                rewrite_spool_ranges(&dir, 100, 2, &bad).is_err(),
+                "ranges {bad:?} should fail"
+            );
+            assert_eq!(fs::read(take_path(&dir)).unwrap(), before);
+        }
+        assert_eq!(read_manifest(&dir).unwrap().committed_frames, 100);
+        std::mem::forget(w);
     }
 
     #[test]

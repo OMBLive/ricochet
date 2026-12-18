@@ -2,7 +2,7 @@
 //!
 //! No allocation, locking, logging or I/O happens in [`Processor::process_interleaved`].
 
-use crate::model::{EffectKind, ProcessingSettings};
+use crate::model::{EffectKind, NoiseReduction, ProcessingSettings};
 
 const GAIN_RAMP_SECS: f32 = 0.010;
 const EFFECT_RAMP_SECS: f32 = 0.015;
@@ -548,13 +548,185 @@ impl Limiter {
     }
 }
 
-/// Complete processing chain: smoothed gain → effect → optional limiter.
+#[derive(Debug, Clone)]
+struct NoiseChannel {
+    hp: Biquad,
+    shelf: Biquad,
+    env: f32,
+    gain: f32,
+}
+
+impl NoiseChannel {
+    fn new(sr: f32, hp_hz: f32, shelf_db: f32) -> Self {
+        let mut hp = Biquad::default();
+        hp.highpass(sr, hp_hz, std::f32::consts::FRAC_1_SQRT_2);
+        let mut shelf = Biquad::default();
+        shelf.high_shelf(sr, 7000.0, shelf_db);
+        Self {
+            hp,
+            shelf,
+            env: 0.0,
+            gain: 1.0,
+        }
+    }
+
+    fn retune(&mut self, sr: f32, hp_hz: f32, shelf_db: f32) {
+        self.hp.highpass(sr, hp_hz, std::f32::consts::FRAC_1_SQRT_2);
+        self.shelf.high_shelf(sr, 7000.0, shelf_db);
+        self.env = 0.0;
+    }
+
+    fn reset(&mut self, sr: f32, hp_hz: f32, shelf_db: f32) {
+        self.hp.highpass(sr, hp_hz, std::f32::consts::FRAC_1_SQRT_2);
+        self.shelf.high_shelf(sr, 7000.0, shelf_db);
+        self.env = 0.0;
+        self.gain = 1.0;
+    }
+}
+
+/// Basic broadband noise suppression: an 80 Hz high-pass, a gentle high-shelf
+/// tuck and a downward expander. The expander lets speech through and pulls
+/// down hiss and room noise in pauses and tails; it is intentionally a simple
+/// real-time cleaner, not a spectral denoiser.
+#[derive(Debug, Clone)]
+struct NoiseSuppressor {
+    sr: f32,
+    channels: usize,
+    level: NoiseReduction,
+    active: NoiseReduction,
+    threshold_db: f32,
+    slope: f32,
+    floor_db: f32,
+    hp_hz: f32,
+    shelf_db: f32,
+    env_release: f32,
+    gain_attack: f32,
+    gain_release: f32,
+    ch: [NoiseChannel; 2],
+}
+
+impl NoiseSuppressor {
+    fn new(sr: u32, channels: usize, level: NoiseReduction) -> Self {
+        let sr_f = sr.max(1) as f32;
+        let mut myself = Self {
+            sr: sr_f,
+            channels: channels.clamp(1, 2),
+            level,
+            active: NoiseReduction::Off,
+            threshold_db: -44.0,
+            slope: 1.0,
+            floor_db: -14.0,
+            hp_hz: 80.0,
+            shelf_db: -2.0,
+            env_release: (-1.0 / (0.080 * sr_f)).exp(),
+            gain_attack: 1.0 - (-1.0 / (0.0015 * sr_f)).exp(),
+            gain_release: 1.0 - (-1.0 / (0.120 * sr_f)).exp(),
+            ch: [
+                NoiseChannel::new(sr_f, 80.0, -2.0),
+                NoiseChannel::new(sr_f, 80.0, -2.0),
+            ],
+        };
+        myself.activate(level);
+        myself
+    }
+
+    fn set_params(&mut self, level: NoiseReduction) {
+        match level {
+            NoiseReduction::Off => {}
+            NoiseReduction::Light => {
+                self.threshold_db = -44.0;
+                self.slope = 1.0; // 2:1 downward expansion below threshold
+                self.floor_db = -14.0;
+                self.hp_hz = 80.0;
+                self.shelf_db = -2.0;
+            }
+            NoiseReduction::Strong => {
+                self.threshold_db = -36.0;
+                self.slope = 2.5; // 3.5:1 below threshold
+                self.floor_db = -32.0;
+                self.hp_hz = 80.0;
+                self.shelf_db = -4.0;
+            }
+        }
+    }
+
+    fn activate(&mut self, level: NoiseReduction) {
+        self.set_params(level);
+        self.active = level;
+        for c in self.ch.iter_mut().take(self.channels) {
+            c.reset(self.sr, self.hp_hz, self.shelf_db);
+        }
+    }
+
+    fn reset_with(&mut self, level: NoiseReduction) {
+        self.level = level;
+        self.activate(level);
+    }
+
+    fn set_level(&mut self, level: NoiseReduction) {
+        if level == self.level {
+            return;
+        }
+        let was_off = self.level == NoiseReduction::Off || self.active == NoiseReduction::Off;
+        self.level = level;
+        self.set_params(level);
+        if level == NoiseReduction::Off {
+            self.active = NoiseReduction::Off;
+            return;
+        }
+        if was_off {
+            self.activate(level);
+        } else {
+            // Keep the current gate gain so switching Light <-> Strong is smooth.
+            self.active = level;
+            for c in self.ch.iter_mut().take(self.channels) {
+                c.retune(self.sr, self.hp_hz, self.shelf_db);
+            }
+        }
+    }
+
+    #[inline]
+    fn process_frame(&mut self, dry: [f32; 2], channels: usize) -> [f32; 2] {
+        if self.level == NoiseReduction::Off || self.active == NoiseReduction::Off {
+            return dry;
+        }
+        let mut out = dry;
+        for (i, o) in out.iter_mut().enumerate().take(channels) {
+            let c = &mut self.ch[i];
+            let filtered = c.shelf.process(c.hp.process(dry[i]));
+            let mag = filtered.abs();
+            c.env = (c.env * self.env_release).max(mag);
+            if c.env < DENORMAL_FLOOR {
+                c.env = 0.0;
+            }
+            let env_db = 20.0 * c.env.max(1.0e-9).log10();
+            let target_db = if env_db >= self.threshold_db {
+                0.0
+            } else {
+                ((env_db - self.threshold_db) * self.slope).max(self.floor_db)
+            };
+            let target_gain = 10.0_f32.powf(target_db / 20.0);
+            let coef = if target_gain > c.gain {
+                self.gain_attack
+            } else {
+                self.gain_release
+            };
+            c.gain += (target_gain - c.gain) * coef;
+            *o = filtered * c.gain;
+        }
+        out
+    }
+}
+
+/// Complete processing chain: smoothed gain → effect → basic noise reduction
+/// → optional limiter.
 #[derive(Debug, Clone)]
 pub struct Processor {
     sample_rate: u32,
     channels: usize,
     gain: Ramp,
     effect: EffectProcessor,
+    noise: NoiseSuppressor,
     limiter: Limiter,
     limiter_enabled: bool,
 }
@@ -567,6 +739,7 @@ impl Processor {
         let gain_linear = 10.0_f32.powf(settings.gain_db / 20.0);
         let mut effect = EffectProcessor::new(sample_rate);
         effect.snap(settings.effect, settings.effective_amount());
+        let noise = NoiseSuppressor::new(sample_rate, channels, settings.noise_reduction);
         let mut limiter = Limiter::new(sample_rate, settings.limiter);
         limiter.reset();
         Self {
@@ -574,6 +747,7 @@ impl Processor {
             channels,
             gain: Ramp::new(gain_linear),
             effect,
+            noise,
             limiter,
             limiter_enabled: settings.limiter,
         }
@@ -595,6 +769,7 @@ impl Processor {
         self.gain.set_target(gain_linear, ramp_samples);
         self.effect
             .set_target(settings.effect, settings.effective_amount());
+        self.noise.set_level(settings.noise_reduction);
         if self.limiter_enabled != settings.limiter {
             self.limiter_enabled = settings.limiter;
             self.limiter.set_enabled(settings.limiter);
@@ -608,6 +783,7 @@ impl Processor {
         self.gain.snap(10.0_f32.powf(settings.gain_db / 20.0));
         self.effect
             .snap(settings.effect, settings.effective_amount());
+        self.noise.reset_with(settings.noise_reduction);
         self.limiter_enabled = settings.limiter;
         self.limiter.set_enabled(settings.limiter);
         self.limiter.reset();
@@ -632,8 +808,9 @@ impl Processor {
             // Keep the effect state advancing even during digital silence so
             // echo tails decay naturally.
             let wet = self.effect.process_frame(dry, ch);
+            let cleaned = self.noise.process_frame(wet, ch);
             for (i, s) in frame.iter_mut().enumerate() {
-                *s = self.limiter.process(wet[i]);
+                *s = self.limiter.process(cleaned[i]);
             }
         }
     }
@@ -741,6 +918,7 @@ mod tests {
                 gain_db: 6.0,
                 limiter: true,
                 bypass_effect: false,
+                ..Default::default()
             };
             let mut p = Processor::new(44_100, 2, &settings);
             let n = 44_100;
@@ -815,6 +993,81 @@ mod tests {
         let mut silence = vec![0.0_f32; 48];
         p.process_interleaved(&mut silence, 1);
         assert!(silence.iter().all(|v| v.abs() < 1e-6));
+    }
+
+    #[test]
+    fn noise_reduction_off_is_transparent() {
+        let settings = ProcessingSettings {
+            noise_reduction: NoiseReduction::Off,
+            limiter: false,
+            ..Default::default()
+        };
+        let mut p = Processor::new(48_000, 1, &settings);
+        let input: Vec<f32> = sine(330.0, 48_000, 0.2, 0.3);
+        let mut output = input.clone();
+        p.process_interleaved(&mut output, 1);
+        assert_eq!(input, output);
+    }
+
+    #[test]
+    fn noise_reduction_strong_pulls_down_hiss_but_keeps_speech() {
+        let settings = ProcessingSettings {
+            noise_reduction: NoiseReduction::Strong,
+            limiter: false,
+            ..Default::default()
+        };
+        let mut p = Processor::new(48_000, 1, &settings);
+        // Quiet broadband-like hiss: 8 kHz tone at -50 dBFS. The expander and
+        // high-shelf should pull it down by at least 25 dB after settling.
+        let hiss = sine(8000.0, 48_000, 1.0, 0.00316);
+        let mut out = hiss.clone();
+        p.process_interleaved(&mut out, 1);
+        let in_rms = rms(&hiss[24_000..]);
+        let out_rms = rms(&out[24_000..]);
+        let reduction_db = 20.0 * (out_rms / in_rms).log10();
+        assert!(
+            reduction_db < -25.0,
+            "hiss reduction only {reduction_db} dB"
+        );
+
+        // A loud voice-like tone is above the expander threshold and should
+        // pass at almost full level.
+        let mut p = Processor::new(48_000, 1, &settings);
+        let speech = sine(440.0, 48_000, 0.5, 0.25);
+        let mut out = speech.clone();
+        p.process_interleaved(&mut out, 1);
+        let in_rms = rms(&speech[12_000..]);
+        let out_rms = rms(&out[12_000..]);
+        let change_db = 20.0 * (out_rms / in_rms).log10();
+        assert!(change_db.abs() < 0.8, "speech level changed {change_db} dB");
+    }
+
+    #[test]
+    fn noise_reduction_light_and_level_switching_stay_finite() {
+        let mut p = Processor::new(
+            44_100,
+            2,
+            &ProcessingSettings {
+                noise_reduction: NoiseReduction::Light,
+                ..Default::default()
+            },
+        );
+        let mut buf: Vec<f32> = (0..44_100 * 2)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.05)
+            .collect();
+        p.process_interleaved(&mut buf, 2);
+        p.update(&ProcessingSettings {
+            noise_reduction: NoiseReduction::Strong,
+            ..Default::default()
+        });
+        let mut buf: Vec<f32> = (0..44_100 * 2)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.05)
+            .collect();
+        p.process_interleaved(&mut buf, 2);
+        p.update(&ProcessingSettings::default());
+        let mut silence = vec![0.0_f32; 4410 * 2];
+        p.process_interleaved(&mut silence, 2);
+        assert!(silence.iter().all(|v| v.is_finite() && v.abs() < 0.01));
     }
 
     #[test]

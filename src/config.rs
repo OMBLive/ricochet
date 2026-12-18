@@ -1,12 +1,16 @@
 //! User settings, XDG paths and safe filename handling.
 
-use crate::model::{EffectKind, Format, MAX_GAIN_DB, MIN_GAIN_DB, PresetKind};
+use crate::model::{EffectKind, Format, MAX_GAIN_DB, MIN_GAIN_DB, NoiseReduction, PresetKind};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub const SETTINGS_VERSION: u32 = 1;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -67,6 +71,9 @@ pub struct AppSettings {
     pub effect: EffectKind,
     pub effect_amount: f32,
     pub bypass_effect: bool,
+    pub noise_reduction: NoiseReduction,
+    #[serde(default = "default_true")]
+    pub normalize: bool,
     pub limiter: bool,
     pub preview_enabled: bool,
     /// Playback volume as a fraction of full scale, 0..=1.
@@ -87,6 +94,8 @@ impl Default for AppSettings {
             effect: EffectKind::None,
             effect_amount: 0.5,
             bypass_effect: false,
+            noise_reduction: NoiseReduction::Off,
+            normalize: true,
             limiter: true,
             preview_enabled: true,
             playback_volume: 0.8,

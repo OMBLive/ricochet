@@ -27,6 +27,11 @@
   <project_group>OMB.live</project_group>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-18">
+      <description>
+        <p>Adds basic noise reduction (Off/Light/Strong), optional peak normalization to −1 dBFS with preview, waveform range selection with Cut and Trim to selection, and one-level undo for edits.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-18">
       <description>
         <p>First public release: PipeWire/ALSA recording, curated effects, limiter, live waveform, crash-safe drafts, in-app playback, and WAV/FLAC/MP3/Opus export with presets.</p>

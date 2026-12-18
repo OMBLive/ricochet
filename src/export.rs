@@ -6,8 +6,8 @@
 //! removed and the draft is left untouched.
 
 use crate::model::{
-    Format, PresetKind, WAV_MAX_DATA_BYTES, preset_spec, target_channels, target_rate,
-    wav_data_bytes,
+    Format, PresetKind, WAV_MAX_DATA_BYTES, normalization_gain, preset_spec, target_channels,
+    target_rate, wav_data_bytes,
 };
 use crate::resample::SincResampler;
 use crate::spool::{Take, take_path};
@@ -36,6 +36,8 @@ pub struct ExportOptions {
     pub format: Format,
     pub preset: PresetKind,
     pub downmix: bool,
+    /// Peak-normalize the take to -1 dBFS (capped at +30 dB of boost).
+    pub normalize: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +149,11 @@ fn export_inner(
     }
     let spec = preset_spec(opts.format, opts.preset, plan.channels);
     let mut encoder = create_encoder(opts.format, opts.preset, plan, &spec, part_path)?;
+    let norm_gain = if opts.normalize {
+        normalization_gain(take.peak_abs)
+    } else {
+        1.0
+    };
 
     let src_ch = take.channels as usize;
     let dst_ch = plan.channels as usize;
@@ -177,7 +184,8 @@ fn export_inner(
             mapped.reserve(want_frames * dst_ch);
             for chunk in in_bytes[..want_bytes].chunks_exact(4) {
                 let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                mapped.push(if v.is_finite() { v } else { 0.0 });
+                let v = if v.is_finite() { v } else { 0.0 };
+                mapped.push(v * norm_gain);
             }
         } else {
             // stereo -> mono downmix (the only possible channel reduction)
@@ -186,7 +194,7 @@ fn export_inner(
                 let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
                 let l = if l.is_finite() { l } else { 0.0 };
                 let r = if r.is_finite() { r } else { 0.0 };
-                mapped.push((l + r) * 0.5);
+                mapped.push((l + r) * 0.5 * norm_gain);
             }
         }
         frames_done += want_frames as u64;
@@ -1029,6 +1037,7 @@ mod tests {
             format: Format::Wav,
             preset: PresetKind::Standard,
             downmix: false,
+            normalize: false,
         };
         let mut progress = |_| {};
         let outcome =
@@ -1055,6 +1064,7 @@ mod tests {
             format: Format::Wav,
             preset: PresetKind::Standard,
             downmix: true,
+            normalize: false,
         };
         let o2 = export_take_to_part(
             &take,
@@ -1078,6 +1088,7 @@ mod tests {
             format: Format::Wav,
             preset: PresetKind::Studio,
             downmix: false,
+            normalize: false,
         };
         export_take_to_part(&take, &opts, &part, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         let bytes = fs::read(&part).unwrap();
@@ -1099,6 +1110,7 @@ mod tests {
                     format,
                     preset,
                     downmix: false,
+                    normalize: false,
                 };
                 let mut calls = 0;
                 let outcome = export_take_to_part(
@@ -1136,6 +1148,7 @@ mod tests {
             format: Format::Opus,
             preset: PresetKind::Standard,
             downmix: false,
+            normalize: false,
         };
         let outcome =
             export_take_to_part(&take, &opts, &part, &mut |_| {}, &AtomicBool::new(false)).unwrap();
@@ -1147,6 +1160,7 @@ mod tests {
             format: Format::Mp3,
             preset: PresetKind::Voice,
             downmix: false,
+            normalize: false,
         };
         let plan = plan_export(&take, &opts).unwrap();
         assert_eq!(plan.sample_rate, 44_100);
@@ -1167,6 +1181,7 @@ mod tests {
             format: Format::Wav,
             preset: PresetKind::Standard,
             downmix: false,
+            normalize: false,
         };
         let cancel = AtomicBool::new(false);
         let mut n = 0;
@@ -1198,6 +1213,7 @@ mod tests {
             format: Format::Wav,
             preset: PresetKind::Standard,
             downmix: false,
+            normalize: false,
         };
         assert!(matches!(
             plan_export(&empty, &opts),
@@ -1207,11 +1223,60 @@ mod tests {
             format: Format::Wav,
             preset: PresetKind::Voice,
             downmix: false,
+            normalize: false,
         };
         assert!(matches!(
             plan_export(&take, &bad),
             Err(ExportError::Invalid(_))
         ));
+        delete_draft(&take.dir).unwrap();
+    }
+
+    #[test]
+    fn normalization_export_hits_minus_one_dbfs_and_can_be_disabled() {
+        let tmp = tempdir().unwrap();
+        let take = make_take(tmp.path(), 48_000, 1, 0.2);
+        let target_peak = 10.0_f32.powf(-1.0 / 20.0);
+        let part = tmp.path().join("normalized.wav.part");
+        let opts = ExportOptions {
+            format: Format::Wav,
+            preset: PresetKind::Studio,
+            downmix: false,
+            normalize: true,
+        };
+        export_take_to_part(&take, &opts, &part, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let bytes = fs::read(&part).unwrap();
+        let mut peak = 0.0_f32;
+        for c in bytes[44..].chunks_exact(3) {
+            let v =
+                i32::from_le_bytes([c[0], c[1], c[2], if c[2] & 0x80 != 0 { 0xff } else { 0x00 }])
+                    as f32
+                    / 8_388_608.0;
+            peak = peak.max(v.abs());
+        }
+        assert!(
+            (peak - target_peak).abs() < 0.002,
+            "normalized peak {peak}, target {target_peak}"
+        );
+
+        let part = tmp.path().join("raw.wav.part");
+        let opts = ExportOptions {
+            format: Format::Wav,
+            preset: PresetKind::Studio,
+            downmix: false,
+            normalize: false,
+        };
+        export_take_to_part(&take, &opts, &part, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let bytes = fs::read(&part).unwrap();
+        let mut raw_peak = 0.0_f32;
+        for c in bytes[44..].chunks_exact(3) {
+            let v =
+                i32::from_le_bytes([c[0], c[1], c[2], if c[2] & 0x80 != 0 { 0xff } else { 0x00 }])
+                    as f32
+                    / 8_388_608.0;
+            raw_peak = raw_peak.max(v.abs());
+        }
+        assert!((raw_peak - 0.4).abs() < 0.01, "raw peak {raw_peak}");
         delete_draft(&take.dir).unwrap();
     }
 
@@ -1224,6 +1289,7 @@ mod tests {
             format: Format::Wav,
             preset: PresetKind::Studio,
             downmix: false,
+            normalize: false,
         };
         let err = plan_export(&take, &opts).unwrap_err();
         assert!(err.to_string().contains("FLAC or Opus"));

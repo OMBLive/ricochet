@@ -319,6 +319,43 @@ impl EffectKind {
     }
 }
 
+/// Basic noise-reduction strength. Implemented as a high-pass/tone clean-up plus
+/// a downward expander that pulls down hiss and room noise between speech.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NoiseReduction {
+    #[default]
+    Off,
+    Light,
+    Strong,
+}
+
+impl NoiseReduction {
+    pub const ALL: [NoiseReduction; 3] = [
+        NoiseReduction::Off,
+        NoiseReduction::Light,
+        NoiseReduction::Strong,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            NoiseReduction::Off => "Off",
+            NoiseReduction::Light => "Light",
+            NoiseReduction::Strong => "Strong",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            NoiseReduction::Off => "No noise reduction.",
+            NoiseReduction::Light => "Gentle hiss tuck and downward expander for quiet rooms.",
+            NoiseReduction::Strong => {
+                "Firmer hiss tuck and expander for noisy rooms; may soften very quiet speech."
+            }
+        }
+    }
+}
+
 /// Complete snapshot of the user-tunable processing settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessingSettings {
@@ -326,6 +363,7 @@ pub struct ProcessingSettings {
     pub effect: EffectKind,
     pub effect_amount: f32, // 0..=1
     pub bypass_effect: bool,
+    pub noise_reduction: NoiseReduction,
     pub limiter: bool,
 }
 
@@ -336,6 +374,7 @@ impl Default for ProcessingSettings {
             effect: EffectKind::None,
             effect_amount: 0.5,
             bypass_effect: false,
+            noise_reduction: NoiseReduction::Off,
             limiter: true,
         }
     }
@@ -364,6 +403,24 @@ impl ProcessingSettings {
             self.effect_amount
         }
     }
+}
+
+/// Peak normalization target for v0.2 exports, in dBFS.
+pub const NORMALIZE_TARGET_DB: f32 = -1.0;
+/// Never boost by more than this, so silent or near-silent takes are not turned
+/// into amplified noise.
+pub const NORMALIZE_MAX_BOOST_DB: f32 = 30.0;
+
+/// Linear gain that brings `peak_abs` to the normalization target. Returns 1.0
+/// for digital silence and never boosts more than +30 dB. Gain can be below 1.0
+/// when a take is hotter than the target (for example with the limiter off).
+pub fn normalization_gain(peak_abs: f32) -> f32 {
+    if !peak_abs.is_finite() || peak_abs <= 1.0e-7 {
+        return 1.0;
+    }
+    let target = 10.0_f32.powf(NORMALIZE_TARGET_DB / 20.0);
+    let max_boost = 10.0_f32.powf(NORMALIZE_MAX_BOOST_DB / 20.0);
+    (target / peak_abs).clamp(1.0e-3, max_boost)
 }
 
 /// Format a frame count as `HH:MM:SS.d`.
@@ -481,6 +538,19 @@ mod tests {
         assert_eq!(bytes, 44_100 * 2 * 2);
         let exact = wav_data_bytes(48_000, 48_000, 48_000, 24, 1);
         assert_eq!(exact, 48_000 * 3);
+    }
+
+    #[test]
+    fn normalization_reaches_target_without_overboosting() {
+        let target = 10.0_f32.powf(NORMALIZE_TARGET_DB / 20.0);
+        let g = normalization_gain(0.1);
+        assert!((0.1 * g - target).abs() < 1e-5);
+        assert!((normalization_gain(2.0) * 2.0 - target).abs() < 1e-5);
+        assert_eq!(normalization_gain(0.0), 1.0);
+        assert_eq!(normalization_gain(1.0e-9), 1.0);
+        assert!(normalization_gain(1.0e-6) <= 10.0_f32.powf(NORMALIZE_MAX_BOOST_DB / 20.0) + 1e-4);
+        assert!(normalization_gain(f32::NAN) == 1.0);
+        assert_eq!(NoiseReduction::default(), NoiseReduction::Off);
     }
 
     #[test]

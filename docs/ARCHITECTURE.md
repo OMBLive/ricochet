@@ -27,7 +27,8 @@ PipeWire/ALSA device
   → lock-free ArrayQueue<[f32; 2]>  (~2.7 s at 192 kHz, drops counted per whole frame)
   → engine thread
       preview: Processor → 50 peaks/s into telemetry scope ring
-      record:  gain ramp → effect (dry crossfade on type change) → limiter
+      record:  gain ramp → effect (dry crossfade on type change) → noise reduction
+               → limiter
                → 5 ms fade-in → 10 ms hold-back buffer → spool (f32 LE PCM) + waveform peaks
   → save:    spool → optional downmix → optional sinc resample → encoder → .part → fsync → rename
 ```
@@ -56,6 +57,12 @@ At Stop the engine drains what is already queued, fades the 10 ms hold-back buff
 ### Playback details
 
 Playback reads the post-effect draft in stereo: mono sources are dual-mono; mono output devices receive an equal blend. The output stream uses the system default output device (PipeWire first, then ALSA), the device default rate and a supported format. A dedicated windowed-sinc renderer provides random access at arbitrary rates; ring underruns go silent and recover on the next block. Natural end stops the stream, rewinds and stays loaded. Output errors stop playback at the current position, surface a message, and never affect the draft or saving.
+
+### Noise reduction, normalization and editing
+
+- **Noise reduction** (`dsp::NoiseSuppressor`) sits between the effect and limiter: an 80 Hz high-pass, a gentle high-shelf tuck at 7 kHz and a peak-envelope downward expander. Light uses a −44 dBFS threshold, 2:1 expansion and −14 dB floor with −2 dB shelf; Strong uses −36 dBFS, 3.5:1 and −32 dB floor with −4 dB shelf. Gain opens in ~1.5 ms and closes in ~120 ms. It is deliberately a basic real-time cleaner, not spectral subtraction.
+- **Peak normalization** is a linear gain computed from `take.peak_abs` to place the peak at −1 dBFS (`normalization_gain`, capped at +30 dB of boost). Export applies it after reading the spool and before mapping/resampling; playback applies the same gain in the output callback so Review preview matches the saved file.
+- **Cut/Trim** is a draft-level destructive edit with one-level undo: `rewrite_spool_ranges` streams only the kept frame ranges into a temporary spool, hard-links the previous `take.pcm` to `take.undo.pcm`, atomically replaces the spool, rewrites the manifest, and the app reloads peaks, metadata and playback. Cuts are hard joins (no crossfade). `undo_spool_edit` restores the undo copy and previous frame count; after leaving Review or relaunching, the edit is simply the take.
 
 ### Design invariants
 

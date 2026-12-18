@@ -175,6 +175,7 @@ fn run_self_test() -> Result<Vec<String>, String> {
                     format,
                     preset,
                     downmix: false,
+                    normalize: true,
                 };
                 let part = out_dir.join(format!("{}-{preset:?}.part", format.label()));
                 let outcome =

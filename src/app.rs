@@ -10,14 +10,14 @@ use crate::export::{
     ExportError, ExportOptions, ExportOutcome, ExportPlan, export_take_to_part, plan_export,
 };
 use crate::model::{
-    APP_NAME, COPYRIGHT, EffectKind, Format, MAX_GAIN_DB, MIN_GAIN_DB, ProcessingSettings,
-    REPOSITORY, WEBSITE, format_duration, format_peak_db, preset_spec, target_channels,
-    target_rate,
+    APP_NAME, COPYRIGHT, EffectKind, Format, MAX_GAIN_DB, MIN_GAIN_DB, NORMALIZE_MAX_BOOST_DB,
+    NORMALIZE_TARGET_DB, NoiseReduction, ProcessingSettings, REPOSITORY, WEBSITE, format_duration,
+    format_peak_db, normalization_gain, preset_spec, target_channels, target_rate,
 };
 use crate::playback::{PlaybackEngine, PlaybackSnapshot, fraction_to_frame};
 use crate::spool::{
-    DraftEntry, Take, delete_draft, format_entry_duration, load_take, mark_saved, new_session_id,
-    scan_drafts,
+    DraftEntry, Take, delete_draft, format_entry_duration, load_take, load_take_from_dir,
+    mark_saved, new_session_id, rewrite_spool_ranges, scan_drafts, undo_spool_edit,
 };
 use chrono::TimeZone;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
@@ -102,6 +102,15 @@ struct ExportJob {
     final_path: PathBuf,
     part_path: PathBuf,
     after: Option<PendingAction>,
+}
+
+#[derive(Debug, Clone)]
+struct EditUndo {
+    frames: u64,
+    peak_abs: f32,
+    peaks: Vec<(f32, f32)>,
+    interrupted: u64,
+    label: &'static str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -300,6 +309,12 @@ pub struct RicochetApp {
     modal: Modal,
     recovery_rx: Option<Receiver<Result<Take, String>>>,
 
+    /// Selected waveform range in source frames [start, end), Review only.
+    selection: Option<(u64, u64)>,
+    selection_anchor: Option<u64>,
+    /// One level of undo for Cut / Trim edits (spool copy stays in the draft).
+    edit_undo: Option<EditUndo>,
+
     allow_close: bool,
     after_stop_action: Option<PendingAction>,
     close_after_start: bool,
@@ -350,6 +365,9 @@ impl RicochetApp {
             banner: None,
             modal: Modal::None,
             recovery_rx: None,
+            selection: None,
+            selection_anchor: None,
+            edit_undo: None,
             allow_close: false,
             after_stop_action: None,
             close_after_start: false,
@@ -764,6 +782,7 @@ impl RicochetApp {
             let _ = delete_draft(&take.dir);
             self.playback.unload();
             self.take = None;
+            self.clear_edit_state();
             self.state = UiState::Idle;
             let text = failure_msg.unwrap_or_else(|| "Nothing was recorded.".into());
             if let Some(action) = after_action {
@@ -787,7 +806,9 @@ impl RicochetApp {
             .clone()
             .unwrap_or_else(|| default_save_folder().to_string_lossy().into_owned());
         self.last_save_error = None;
+        self.clear_edit_state();
         self.playback.load(take.clone());
+        self.update_playback_normalization();
         self.take = Some(take.clone());
         self.state = UiState::Review;
         if let Some(msg) = failure_msg {
@@ -889,7 +910,165 @@ impl RicochetApp {
             format: self.settings.format,
             preset: self.settings.preset(),
             downmix: self.settings.downmix,
+            normalize: self.settings.normalize,
         }
+    }
+
+    /// Linear gain that peak-normalizes the current draft for Review playback.
+    fn current_normalization_gain(&self) -> f32 {
+        if !self.settings.normalize {
+            return 1.0;
+        }
+        normalization_gain(self.take.as_ref().map(|t| t.peak_abs).unwrap_or(0.0))
+    }
+
+    fn update_playback_normalization(&mut self) {
+        self.playback
+            .set_normalization_gain(self.current_normalization_gain());
+    }
+
+    fn clear_edit_state(&mut self) {
+        self.selection = None;
+        self.selection_anchor = None;
+        self.edit_undo = None;
+    }
+
+    /// Apply a destructive Cut/Trim edit to the draft spool and reload
+    /// playback/metadata. The previous spool is kept for one-level undo.
+    fn apply_edit(&mut self, keep_ranges: &[(u64, u64)], label: &'static str) {
+        if self.state != UiState::Review {
+            return;
+        }
+        let Some(old) = self.take.clone() else { return };
+        self.playback.pause();
+        if let Err(e) = rewrite_spool_ranges(&old.dir, old.frames, old.channels, keep_ranges) {
+            self.modal = Modal::Message {
+                title: "Couldn't edit recording".into(),
+                body: format!("{e}\n\nThe take was left unchanged."),
+            };
+            return;
+        }
+        let undo = EditUndo {
+            frames: old.frames,
+            peak_abs: old.peak_abs,
+            peaks: old.peaks.clone(),
+            interrupted: old.interrupted,
+            label,
+        };
+        let new_take = match load_take_from_dir(&old.dir) {
+            Ok(t) => t,
+            Err(e) => {
+                // Put the previous spool back so metadata and audio stay in sync.
+                let _ = undo_spool_edit(&old.dir, old.frames);
+                self.modal = Modal::Message {
+                    title: "Couldn't apply edit".into(),
+                    body: format!(
+                        "The edited draft could not be read back ({e}); the original take was kept."
+                    ),
+                };
+                return;
+            }
+        };
+        self.edit_undo = Some(undo);
+        self.selection = None;
+        self.selection_anchor = None;
+        self.take = Some(new_take.clone());
+        self.playback.load(new_take);
+        self.update_playback_normalization();
+        self.last_save_error = None;
+        self.banner = Some(Banner {
+            kind: BannerKind::Info,
+            text: format!(
+                "{label} applied. Undo last edit restores the previous version; the change is saved with this take."
+            ),
+        });
+        self.playback_snap = self.playback.snapshot();
+    }
+
+    fn cut_selection(&mut self) {
+        let (Some(take), Some((a, b))) = (self.take.clone(), self.selection) else {
+            return;
+        };
+        let a = a.min(take.frames);
+        let b = b.min(take.frames);
+        if a >= b {
+            self.selection = None;
+            return;
+        }
+        let mut keep = Vec::new();
+        if a > 0 {
+            keep.push((0, a));
+        }
+        if b < take.frames {
+            keep.push((b, take.frames));
+        }
+        if keep.is_empty() {
+            self.selection = None;
+            self.modal = Modal::Message {
+                title: "Can't cut".into(),
+                body: "The selection covers the whole recording. Use Discard if you do not want to keep the take."
+                    .into(),
+            };
+            return;
+        }
+        self.apply_edit(&keep, "Cut");
+    }
+
+    fn trim_selection(&mut self) {
+        let (Some(take), Some((a, b))) = (self.take.clone(), self.selection) else {
+            return;
+        };
+        let a = a.min(take.frames);
+        let b = b.min(take.frames);
+        if a >= b {
+            self.selection = None;
+            return;
+        }
+        if a == 0 && b >= take.frames {
+            self.selection = None;
+            return;
+        }
+        self.apply_edit(&[(a, b)], "Trim");
+    }
+
+    fn undo_last_edit(&mut self) {
+        if self.state != UiState::Review {
+            return;
+        }
+        let Some(undo) = self.edit_undo.clone() else {
+            return;
+        };
+        let Some(current) = self.take.clone() else {
+            self.edit_undo = None;
+            return;
+        };
+        self.playback.pause();
+        if let Err(e) = undo_spool_edit(&current.dir, undo.frames) {
+            self.modal = Modal::Message {
+                title: "Couldn't undo".into(),
+                body: format!("{e}\n\nThe current version was kept."),
+            };
+            return;
+        }
+        let restored = Take {
+            frames: undo.frames,
+            peak_abs: undo.peak_abs,
+            peaks: undo.peaks,
+            interrupted: undo.interrupted,
+            ..current
+        };
+        self.edit_undo = None;
+        self.selection = None;
+        self.selection_anchor = None;
+        self.take = Some(restored.clone());
+        self.playback.load(restored);
+        self.update_playback_normalization();
+        self.last_save_error = None;
+        self.banner = Some(Banner {
+            kind: BannerKind::Info,
+            text: format!("Undid the last {} edit.", undo.label.to_lowercase()),
+        });
+        self.playback_snap = self.playback.snapshot();
     }
 
     fn build_save_target(
@@ -1114,6 +1293,7 @@ impl RicochetApp {
             }
         }
         self.state = UiState::Saved;
+        self.clear_edit_state();
         self.export_progress = 0.0;
         self.last_save_error = None;
         self.banner = Some(Banner {
@@ -1136,6 +1316,7 @@ impl RicochetApp {
     }
 
     fn cleanup_saved_cache_and_idle(&mut self) {
+        self.clear_edit_state();
         self.playback.unload();
         if let Some(take) = self.take.take() {
             if let Err(e) = delete_draft(&take.dir) {
@@ -1149,6 +1330,7 @@ impl RicochetApp {
     }
 
     fn discard_current_and(&mut self, ctx: &egui::Context, action: PendingAction) {
+        self.clear_edit_state();
         self.playback.unload();
         if let Some(take) = self.take.take() {
             if let Err(e) = delete_draft(&take.dir) {
@@ -1218,7 +1400,9 @@ impl RicochetApp {
             Ok(take) => {
                 self.modal = Modal::None;
                 self.playback.unload();
+                self.clear_edit_state();
                 self.playback.load(take.clone());
+                self.update_playback_normalization();
                 self.take = Some(take.clone());
                 self.stop_capture();
                 self.state = UiState::Review;
@@ -1362,6 +1546,7 @@ fn processing_from(s: &AppSettings) -> ProcessingSettings {
         effect: s.effect,
         effect_amount: s.effect_amount,
         bypass_effect: s.bypass_effect,
+        noise_reduction: s.noise_reduction,
         limiter: s.limiter,
     }
     .clamped()

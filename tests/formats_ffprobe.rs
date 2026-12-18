@@ -88,6 +88,7 @@ fn every_preset_produces_a_valid_playable_file() {
                 format,
                 preset,
                 downmix: false,
+                normalize: false,
             };
             let part = out_dir.join(format!("test-{:?}-{:?}.part", format, preset));
             let outcome =
@@ -179,6 +180,7 @@ fn every_preset_produces_a_valid_playable_file() {
         format: Format::Opus,
         preset: PresetKind::Voice,
         downmix: false,
+        normalize: false,
     };
     let part = out_dir.join("voice-opus.part");
     export_take_to_part(&take, &opts, &part, &mut |_| {}, &AtomicBool::new(false)).unwrap();

@@ -26,6 +26,7 @@ Use the release build on a real desktop session. At least one PipeWire test sour
 - [ ] Move gain while speaking: meter changes, slider resets to 0 dB, no clicks at start/stop.
 - [ ] Each effect at several amounts plus Bypass: clearly audible in playback; changing effect during recording does not click and is reflected in the saved take.
 - [ ] Limiter on: loud signal never exceeds −1 dBFS in output. Limiter off: loud signal shows clipping warning and save panel warns before save.
+- [ ] Noise reduction Light and Strong: preview and recorded waveform show less hiss between words; speech stays intelligible; switching Off/Light/Strong live does not click; Strong softens very quiet speech noticeably.
 - [ ] Pause: waveform dims, timer stops, audio spoken while paused is absent from the take, Resume continues without clicks.
 - [ ] Stop with Slapback Echo: echo tail decays naturally; Stop without effect ends after the short fade.
 - [ ] Very short take (< 0.1 s): saves normally or discard works; zero-frame Stop shows nothing recorded and leaves no draft.
@@ -34,6 +35,9 @@ Use the release build on a real desktop session. At least one PipeWire test sour
 
 - [ ] Review: Play/Pause, Start, click and drag seek on the waveform; time readout and playhead agree; playback at end rewinds.
 - [ ] Volume control changes loudness only; saved file is unaffected.
+- [ ] Normalize to −1 dBFS: gain readout matches recorded peak; preview playback is louder/quieter by the same amount; saved WAV/FLAC/MP3/Opus peaks land at −1 dBFS (within codec tolerance); unchecking it restores the recorded level. A near-silent take shows the +30 dB cap note and is not blown up further.
+- [ ] Edit: drag-select part of the waveform shows the amber range and timing; Cut selection removes exactly that range, timer and waveform update, playback seeks from the join; Trim to selection keeps only the range; Clear removes the selection; Undo last edit restores the previous take and waveform. After leaving Review the undo is no longer offered and the edited take is what saves.
+- [ ] Edit edge cases: a click without dragging only seeks; a drag covering the whole waveform disables Cut/Trim; cutting nearly everything still leaves a valid playable take; saving after an edit includes the edit.
 - [ ] Save each format and preset (WAV Standard/Studio, FLAC Standard/Studio, MP3 Voice/Standard/High, Opus Voice/Standard/High); each opens in `ffplay`/VLC and matches duration within a fraction of a second.
 - [ ] Mono source stays mono; stereo source saves stereo unless Downmix to mono is checked; Voice presets force mono.
 - [ ] Filename with spaces, Unicode, leading/trailing spaces, missing extension and a typed wrong extension all produce the expected sanitised name and extension.

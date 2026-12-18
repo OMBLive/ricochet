@@ -291,6 +291,7 @@ impl RicochetApp {
             let mut amount_pct = self.settings.effect_amount * 100.0;
             let mut bypass = self.settings.bypass_effect;
             let mut limiter = self.settings.limiter;
+            let mut noise = self.settings.noise_reduction;
 
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Gain").size(12.5).color(p.muted));
@@ -327,15 +328,31 @@ impl RicochetApp {
                 ui.add_space(8.0);
                 ui.checkbox(&mut limiter, "Limiter (−1 dBFS)")
                     .on_hover_text("Keeps the recorded signal below −1 dBFS. Turn off only if you need raw levels; peaks above full scale will clip on export.");
+                ui.add_space(8.0);
+                ui.label(RichText::new("Noise reduction").size(12.5).color(p.muted));
+                egui::ComboBox::from_id_salt("noise-reduction")
+                    .selected_text(RichText::new(noise.label()).color(p.text))
+                    .width(92.0)
+                    .show_ui(ui, |ui| {
+                        for level in NoiseReduction::ALL {
+                            ui.selectable_value(&mut noise, level, level.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Basic hiss cleaner: high-pass, gentle high-shelf tuck and a downward expander that lowers noise between words. Strong may soften very quiet speech.");
             });
             ui.add_space(2.0);
-            let desc = if effect == EffectKind::None {
+            let mut desc = if effect == EffectKind::None {
                 "No effect. Gain and limiter only.".to_string()
             } else if bypass {
                 format!("Bypassed · {}", effect.description())
             } else {
                 effect.description().to_string()
             };
+            if noise != NoiseReduction::Off {
+                desc.push_str("  ·  Noise reduction: ");
+                desc.push_str(noise.description());
+            }
             ui.label(RichText::new(desc).size(12.0).color(p.muted));
 
             let mut processing_changed = false;
@@ -358,6 +375,10 @@ impl RicochetApp {
             }
             if limiter != self.settings.limiter {
                 self.settings.limiter = limiter;
+                processing_changed = true;
+            }
+            if noise != self.settings.noise_reduction {
+                self.settings.noise_reduction = noise;
                 processing_changed = true;
             }
             if processing_changed {
@@ -408,6 +429,17 @@ impl RicochetApp {
                 let view_scale = (take.peak_abs * 1.12).clamp(0.02, 1.06);
                 let amp_to_y = |v: f32| center_y - (v / view_scale).clamp(-1.06, 1.06) * half;
                 let peaks = &take.peaks;
+                let editable = self.state == UiState::Review;
+                let frame_at = |x: f32| -> u64 {
+                    if take.frames == 0 {
+                        0
+                    } else {
+                        let f = ((x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
+                        ((f as f64) * take.frames as f64)
+                            .floor()
+                            .min((take.frames - 1) as f64) as u64
+                    }
+                };
                 if !peaks.is_empty() && take.frames > 0 {
                     let bars = ((inner.width() / 2.6).floor() as usize).clamp(80, 1400);
                     let bar_w = inner.width() / bars as f32;
@@ -435,6 +467,28 @@ impl RicochetApp {
                         );
                     }
                 }
+                // Selected range overlay (Review editing).
+                if let Some((a, b)) = self.selection {
+                    if take.frames > 0 && b > a {
+                        let x1 = inner.left() + inner.width() * (a as f32 / take.frames as f32);
+                        let x2 = inner.left() + inner.width() * (b as f32 / take.frames as f32);
+                        let sel_rect = egui::Rect::from_min_max(
+                            Pos2::new(x1, inner.top()),
+                            Pos2::new(x2, inner.bottom()),
+                        );
+                        painter.rect_filled(
+                            sel_rect,
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(p.warn.r(), p.warn.g(), p.warn.b(), 42),
+                        );
+                        for x in [x1, x2] {
+                            painter.line_segment(
+                                [Pos2::new(x, inner.top()), Pos2::new(x, inner.bottom())],
+                                Stroke::new(1.5, p.warn),
+                            );
+                        }
+                    }
+                }
                 // Playhead.
                 let snap = &self.playback_snap;
                 let frac = if take.frames > 0 {
@@ -452,11 +506,45 @@ impl RicochetApp {
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if resp.clicked() || resp.dragged() {
+                    if editable {
+                        if resp.drag_started() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let f = frame_at(pos.x);
+                                self.playback.pause();
+                                self.selection_anchor = Some(f);
+                                self.selection = Some((f, (f + 1).min(take.frames)));
+                            }
+                        } else if resp.dragged() {
+                            if let (Some(anchor), Some(pos)) =
+                                (self.selection_anchor, resp.interact_pointer_pos())
+                            {
+                                let cur = frame_at(pos.x);
+                                let lo = anchor.min(cur);
+                                let hi = (anchor.max(cur) + 1).min(take.frames);
+                                self.selection = Some((lo, hi));
+                            }
+                        } else if resp.drag_stopped() {
+                            self.selection_anchor = None;
+                            if let Some((a, b)) = self.selection {
+                                if b.saturating_sub(a) <= 1 {
+                                    self.selection = None;
+                                } else {
+                                    self.playback.seek(a);
+                                }
+                            }
+                        } else if resp.clicked() {
+                            self.selection = None;
+                            self.selection_anchor = None;
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let f = ((pos.x - inner.left()) / inner.width().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                self.playback.seek(fraction_to_frame(f, take.frames));
+                            }
+                        }
+                    } else if resp.clicked() || resp.dragged() {
                         if let Some(pos) = resp.interact_pointer_pos() {
                             let f = ((pos.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
-                            let frame = fraction_to_frame(f, take.frames);
-                            self.playback.seek(frame);
+                            self.playback.seek(fraction_to_frame(f, take.frames));
                         }
                     }
                 }
@@ -739,6 +827,78 @@ impl RicochetApp {
         }
     }
 
+    fn draw_edit_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        let take_meta = self.take.as_ref().map(|t| (t.frames, t.sample_rate));
+        let selection = self.selection;
+        let has_undo = self.edit_undo.is_some();
+        let mut cut = false;
+        let mut trim = false;
+        let mut clear = false;
+        let mut undo = false;
+        ui.horizontal_wrapped(|ui| {
+            if let (Some((a, b)), Some((total, rate))) = (selection, take_meta) {
+                let whole = a == 0 && b >= total;
+                ui.label(
+                    RichText::new(format!(
+                        "Selected {} – {} ({})",
+                        format_duration(a.min(total), rate),
+                        format_duration(b.min(total), rate),
+                        format_duration(b.saturating_sub(a), rate)
+                    ))
+                    .size(12.5)
+                    .color(p.warn),
+                );
+                if secondary_button_state(ui, p, !whole && b > a, "Cut selection", 112.0)
+                    .on_hover_text("Remove the selected range and join the audio before and after it. One-level undo is available.")
+                    .clicked()
+                {
+                    cut = true;
+                }
+                if secondary_button_state(ui, p, !whole && b > a, "Trim to selection", 132.0)
+                    .on_hover_text("Keep only the selected range and remove everything before and after it.")
+                    .clicked()
+                {
+                    trim = true;
+                }
+                if secondary_button(ui, p, "Clear", 64.0).clicked() {
+                    clear = true;
+                }
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Edit: drag across the waveform to select a part, then cut it out or trim to it. A click still seeks.",
+                        )
+                        .size(12.0)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+            if has_undo {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, p, "Undo last edit", 124.0).clicked() {
+                        undo = true;
+                    }
+                });
+            }
+        });
+        if clear {
+            self.selection = None;
+            self.selection_anchor = None;
+        }
+        if cut {
+            self.cut_selection();
+        } else if trim {
+            self.trim_selection();
+        } else if undo {
+            self.undo_last_edit();
+        }
+    }
+
     fn new_recording_requested(&mut self, ctx: &egui::Context) {
         match self.state {
             UiState::Review => self.open_unsaved_modal(PendingAction::GoIdle, ctx),
@@ -826,7 +986,10 @@ impl RicochetApp {
                         ui.label(RichText::new("Finishing the take and saving it to the draft folder…").size(14.0).color(p.text));
                     });
                 }
-                UiState::Review => self.draw_playback_row(ui, p, false, ctx),
+                UiState::Review => {
+                    self.draw_playback_row(ui, p, false, ctx);
+                    self.draw_edit_row(ui, p);
+                }
                 UiState::Saved => self.draw_playback_row(ui, p, true, ctx),
                 UiState::Saving => {}
             }
@@ -944,6 +1107,7 @@ impl RicochetApp {
             let format = self.settings.format;
             let mut preset = self.settings.preset();
             let mut downmix = self.settings.downmix;
+            let mut normalize = self.settings.normalize;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Preset").size(12.0).color(p.muted));
                 egui::ComboBox::from_id_salt("save-preset")
@@ -972,12 +1136,52 @@ impl RicochetApp {
                 self.settings.downmix = downmix;
                 self.mark_settings_dirty();
             }
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut normalize, "Normalize peak to −1 dBFS")
+                    .on_hover_text("Applies a single clean gain to the saved file so its loudest peak lands at −1 dBFS. Preview playback follows this setting. Boosts are capped at +30 dB so silence is never amplified.");
+                if normalize != self.settings.normalize {
+                    self.settings.normalize = normalize;
+                    self.mark_settings_dirty();
+                    self.update_playback_normalization();
+                }
+                let gain = if self.settings.normalize {
+                    normalization_gain(take.peak_abs)
+                } else {
+                    1.0
+                };
+                if !self.settings.normalize {
+                    ui.label(RichText::new("Off — the saved peak stays as recorded.").size(11.5).color(p.muted));
+                } else if take.peak_abs <= 1.0e-7 || (gain - 1.0).abs() < 1.0e-4 {
+                    ui.label(RichText::new("Peak is already at or above the target; no boost applied.").size(11.5).color(p.muted));
+                } else {
+                    let gain_db = 20.0 * gain.log10();
+                    let target = 10.0_f32.powf(NORMALIZE_TARGET_DB / 20.0);
+                    let wanted = target / take.peak_abs;
+                    let cap = 10.0_f32.powf(NORMALIZE_MAX_BOOST_DB / 20.0);
+                    let message = if wanted > cap * 1.001 {
+                        format!(
+                            "Boost capped at {:+.1} dB (recorded peak {}; target −1 dBFS is not reached).",
+                            gain_db,
+                            format_peak_db(take.peak_abs)
+                        )
+                    } else {
+                        format!(
+                            "Applies {:+.1} dB (recorded peak {}).",
+                            gain_db,
+                            format_peak_db(take.peak_abs)
+                        )
+                    };
+                    ui.label(RichText::new(message).size(11.5).color(p.muted));
+                }
+            });
             let preset = self.settings.preset();
             let downmix = self.settings.downmix;
+            let normalize = self.settings.normalize;
             let channels = target_channels(take.channels, downmix, format, preset);
             let out_rate = target_rate(take.sample_rate, format, preset);
             let spec = preset_spec(format, preset, channels);
-            let opts = ExportOptions { format, preset, downmix };
+            let opts = ExportOptions { format, preset, downmix, normalize };
             let plan = plan_export(&take, &opts);
             let detail = match &plan {
                 Ok(pl) => format!(
@@ -994,17 +1198,31 @@ impl RicochetApp {
                 // already reflected in detail; kept for clarity
             }
             if take.peak_abs > 1.0 {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Warning: this take peaked at {} and exceeds full scale (the limiter was off). Peaks will be clipped when saving.",
-                            format_peak_db(take.peak_abs)
-                        ))
-                        .size(12.5)
-                        .color(p.warn),
-                    )
-                    .wrap(),
-                );
+                if normalize {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "This take peaked at {} (limiter off). Normalization will reduce it to −1 dBFS on save.",
+                                format_peak_db(take.peak_abs)
+                            ))
+                            .size(12.5)
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Warning: this take peaked at {} and exceeds full scale (the limiter was off). Peaks will be clipped when saving. Turn on normalization to reduce it instead.",
+                                format_peak_db(take.peak_abs)
+                            ))
+                            .size(12.5)
+                            .color(p.warn),
+                        )
+                        .wrap(),
+                    );
+                }
             }
             if let Err(e) = &plan {
                 ui.add(egui::Label::new(RichText::new(e.to_string()).size(12.5).color(p.clip)).wrap());

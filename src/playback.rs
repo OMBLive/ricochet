@@ -45,6 +45,7 @@ enum PlaybackCommand {
     Pause,
     Seek(u64),
     SetVolume(f32),
+    SetNormalizationGain(f32),
     Unload,
     Shutdown,
 }
@@ -87,6 +88,14 @@ impl PlaybackEngine {
         let _ = self.tx.send(PlaybackCommand::SetVolume(volume));
     }
 
+    /// Linear output gain used to preview peak-normalized audio. This is
+    /// separate from the user's playback-volume control.
+    pub fn set_normalization_gain(&self, gain: f32) {
+        let _ = self
+            .tx
+            .send(PlaybackCommand::SetNormalizationGain(gain.max(0.0)));
+    }
+
     pub fn unload(&self) {
         let _ = self.tx.send(PlaybackCommand::Unload);
     }
@@ -122,6 +131,7 @@ struct Shared {
     epoch: AtomicU64,
     consumed: AtomicU64,
     volume: AtomicU32,
+    normalization_gain: AtomicU32,
 }
 
 impl Shared {
@@ -131,6 +141,7 @@ impl Shared {
             epoch: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
+            normalization_gain: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
 
@@ -227,7 +238,8 @@ fn make_output_callback(
                 last = [0.0, 0.0];
             }
             let playing = shared.playing.load(Ordering::Relaxed);
-            let vol = f32::from_bits(shared.volume.load(Ordering::Relaxed));
+            let vol = f32::from_bits(shared.volume.load(Ordering::Relaxed))
+                * f32::from_bits(shared.normalization_gain.load(Ordering::Relaxed));
             let mut out = [0.0_f32; 2];
             if playing {
                 if let Some(f) = ring.pop() {
@@ -673,6 +685,11 @@ impl Worker {
                 self.shared
                     .volume
                     .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            }
+            PlaybackCommand::SetNormalizationGain(g) => {
+                self.shared
+                    .normalization_gain
+                    .store(g.clamp(0.0, 10.0).to_bits(), Ordering::Relaxed);
             }
             PlaybackCommand::Unload => self.unload(),
             PlaybackCommand::Shutdown => {}
