@@ -9,7 +9,11 @@ cargo test --all-targets
 ./target/release/ricochet --self-test
 ```
 
-`cargo test` includes unit tests for sample conversion, DSP/effects, limiter ceiling, resampling, spool commits/recovery/truncation/quarantine, engine start/pause/resume/stop/overflow/watchdog, export cancellation/limits, playback rendering/lifecycle and (when `ffmpeg`/`ffprobe` are installed) a full decode-validation of every format and preset. A real playback test runs only when a system output device exists and is skipped otherwise.
+`cargo test` includes unit tests for sample conversion, DSP/effects, limiter ceiling, resampling, spool commits/recovery/truncation/quarantine, engine start/pause/resume/stop/overflow/watchdog, export cancellation/limits, playback rendering/lifecycle and (when `ffmpeg`/`ffprobe` are installed) a full decode-validation of every format and preset. The one test that opens a real output device is opt-in for headless CI; run it on a desktop with:
+
+```sh
+RICOCHET_RUN_AUDIO_TESTS=1 cargo test --lib playback::tests::real_playback -- --nocapture
+```
 
 ## Manual hardware checklist
 
