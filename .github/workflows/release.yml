@@ -46,9 +46,15 @@ jobs:
           set -eu
           VERSION="${GITHUB_REF_NAME#v}"
           NAME="ricochet-${VERSION}-linux-x86_64"
-          mkdir -p "dist/${NAME}"
+          mkdir -p "dist/${NAME}/lib"
           cp target/release/ricochet "dist/${NAME}/ricochet"
           strip "dist/${NAME}/ricochet"
+          # libFLAC's SONAME changes between distributions (e.g. 12 on Ubuntu
+          # 24.04, 14 on newer releases). Bundle the unmodified runtime
+          # libraries used by this build in the tarball; the binary's rpath
+          # finds them in ./lib, while system PipeWire/ALSA/LAME remain shared.
+          cp -L /usr/lib/x86_64-linux-gnu/libFLAC.so.12 "dist/${NAME}/lib/libFLAC.so.12"
+          cp -L /usr/lib/x86_64-linux-gnu/libogg.so.0 "dist/${NAME}/lib/libogg.so.0"
           cp packaging/linux/live.omb.Ricochet.desktop \
              packaging/linux/live.omb.Ricochet.svg \
              packaging/linux/live.omb.Ricochet-256.png \
@@ -86,7 +92,7 @@ jobs:
           - \`${{ steps.package.outputs.name }}.tar.gz\` — extract, then run \`./ricochet\` or \`./install-local.sh\`
           - \`SHA256SUMS\` — verify with \`sha256sum -c SHA256SUMS\`
 
-          Runtime libraries: PipeWire (preferred) and ALSA, FLAC, LAME (MP3, LGPL-3.0, dynamically linked) and Opus. See README for package names and build instructions.
+          Runtime libraries: PipeWire (preferred) and ALSA, plus LAME for MP3 (LGPL-3.0, dynamically linked from the system). The archive bundles the unmodified libFLAC/libogg runtime libraries it was built against so it runs across distributions with different FLAC SONAMEs. See README for package names and build instructions.
 
           Ricochet is MIT-licensed, © 2026 OMB.live. Third-party licence notices are included in the archive.
           EOF

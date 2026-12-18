@@ -11,6 +11,10 @@ install -d "$PREFIX/bin" "$PREFIX/share/applications" \
   "$PREFIX/share/metainfo" "$PREFIX/share/doc/ricochet"
 
 install -m 755 "$HERE/ricochet" "$PREFIX/bin/ricochet"
+install -d "$PREFIX/lib/ricochet"
+if [ -d "$HERE/lib" ]; then
+  install -m 644 "$HERE/lib/"* "$PREFIX/lib/ricochet/"
+fi
 install -m 644 "$HERE/live.omb.Ricochet.desktop" "$PREFIX/share/applications/live.omb.Ricochet.desktop"
 install -m 644 "$HERE/live.omb.Ricochet.svg" "$PREFIX/share/icons/hicolor/scalable/apps/live.omb.Ricochet.svg"
 install -m 644 "$HERE/live.omb.Ricochet-256.png" "$PREFIX/share/icons/hicolor/256x256/apps/live.omb.Ricochet.png"

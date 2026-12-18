@@ -6,10 +6,11 @@ Ricochet is built with the open-source components listed below. They remain unde
 |---|---|---|
 | PipeWire (libpipewire-0.3) | MIT | Preferred audio capture/playback host, dynamically linked |
 | ALSA (libasound) | LGPL-2.1-or-later | Fallback audio host on Linux, dynamically linked |
-| libFLAC | BSD-3-Clause | Streaming FLAC encoding, dynamically linked |
+| libFLAC | BSD-3-Clause | Streaming FLAC encoding; linked dynamically from the system when building, and the unmodified runtime library is bundled in the official tarball |
+| libogg | BSD-3-Clause | Dependency of libFLAC for Ogg framing; unmodified runtime library bundled in the official tarball |
 | LAME (libmp3lame) | LGPL-3.0-or-later | MP3 encoding, dynamically linked |
 | libopus | BSD-3-Clause | Opus encoding for Ogg Opus, compiled into the binary via the opusic-sys crate |
-PipeWire, ALSA, libFLAC and LAME are linked dynamically from the system and are not part of Ricochet's MIT-licensed source; their corresponding source is available from their upstream projects and distributions. The official tarball does not bundle those shared libraries. libopus is statically compiled into the binary through opusic-sys and its BSD-3-Clause licence text is included with the Rust crate notices below.
+PipeWire, ALSA, libFLAC and LAME are linked dynamically from the system and are not part of Ricochet's MIT-licensed source; their corresponding source is available from their upstream projects and distributions. The official tarball does not bundle those system shared libraries (libFLAC and libogg are bundled unmodified for FLAC SONAME compatibility; their BSD-3-Clause licence texts are included with the Rust crate notices below, and their upstream sources are available from xiph.org). libopus is statically compiled into the binary through opusic-sys and its BSD-3-Clause licence text is included with the Rust crate notices below.
 ## Embedded UI fonts
 
 The interface uses the default fonts bundled by egui/epaint (see the `epaint_default_fonts` entry below for the applicable licence texts).
