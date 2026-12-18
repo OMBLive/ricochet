@@ -1,0 +1,59 @@
+name: Bug report
+description: Report something that is broken or surprising in Ricochet.
+title: "[Bug]: "
+labels: ["bug", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Ricochet. Do not attach private recordings or personal audio; synthetic steps are enough.
+        For security issues, use private vulnerability reporting instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Ricochet version
+      description: Output of `ricochet --version`
+      placeholder: "Ricochet 0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Distribution and version, architecture, desktop session (Wayland/X11) and audio backend (PipeWire/ALSA).
+      placeholder: "Ubuntu 27.04 x86_64, GNOME Wayland, PipeWire 1.6"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Select input ...
+        2. Set gain to ...
+        3. Press Record and ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and device list
+      description: Relevant lines from `~/.local/state/ricochet/logs/ricochet.log` and `ricochet --list-devices`. Remove anything personal.
+      render: text
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you get Ricochet?
+      options:
+        - GitHub release tarball
+        - Built from source
+        - Other / distribution package
+    validations:
+      required: true

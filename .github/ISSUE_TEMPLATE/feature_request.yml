@@ -1,0 +1,43 @@
+name: Feature request
+description: Suggest an improvement or a new capability for Ricochet.
+title: "[Feature]: "
+labels: ["enhancement", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ricochet aims to stay small, fast and focused. Describe the problem first, then the change you would like.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Who is affected, and in what situation?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+      description: What should happen? Include alternatives you considered.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Recording / capture / devices
+        - Effects / audio processing
+        - Playback
+        - Formats / export
+        - Interface / accessibility
+        - Platform support / packaging
+        - Documentation / contributor experience
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: contribution
+    attributes:
+      label: Would you like to help build it?
+      description: Optional. Say if you can contribute code, testing on hardware, design or documentation.

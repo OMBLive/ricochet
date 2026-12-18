@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>live.omb.Ricochet</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Ricochet</name>
+  <summary>Free, lightweight sound recorder by OMB.live</summary>
+  <description>
+    <p>
+      Ricochet records audio from any input source through PipeWire (with an ALSA fallback).
+      Choose an input, set gain, add an optional voice or tone effect, press Record, watch the
+      live waveform, listen back, and save in WAV, FLAC, MP3 or Ogg Opus with sensible presets.
+    </p>
+    <p>
+      Recordings are spooled to crash-safe private drafts, so a disconnected device, crash or
+      power loss does not lose committed audio. Ricochet has no accounts, no telemetry, no network
+      access and never uploads audio.
+    </p>
+  </description>
+  <launchable type="desktop-id">live.omb.Ricochet.desktop</launchable>
+  <url type="homepage">https://omb.live</url>
+  <url type="bugtracker">https://github.com/OMBLive/ricochet/issues</url>
+  <url type="vcs-browser">https://github.com/OMBLive/ricochet</url>
+  <developer id="live.omb">
+    <name>OMB.live</name>
+  </developer>
+  <project_group>OMB.live</project_group>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-18">
+      <description>
+        <p>First public release: PipeWire/ALSA recording, curated effects, limiter, live waveform, crash-safe drafts, in-app playback, and WAV/FLAC/MP3/Opus export with presets.</p>
+      </description>
+    </release>
+  </releases>
+</component>

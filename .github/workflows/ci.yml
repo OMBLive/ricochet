@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and validation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libpipewire-0.3-dev libflac-dev \
+            libmp3lame-dev libopus-dev ffmpeg desktop-file-utils appstream
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests (includes ffprobe/ffmpeg format validation)
+        run: cargo test --all-targets --locked
+
+      - name: Release build and offline self-test
+        run: |
+          cargo build --release --locked
+          ./target/release/ricochet --self-test
+          ./target/release/ricochet --version
+
+      - name: Validate desktop and AppStream metadata
+        run: |
+          desktop-file-validate packaging/linux/live.omb.Ricochet.desktop
+          appstreamcli validate --no-net packaging/linux/live.omb.Ricochet.metainfo.xml

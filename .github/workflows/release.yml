@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libpipewire-0.3-dev libflac-dev \
+            libmp3lame-dev libopus-dev ffmpeg desktop-file-utils appstream
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Checks
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --all-targets --locked
+          cargo build --release --locked
+          ./target/release/ricochet --self-test
+          desktop-file-validate packaging/linux/live.omb.Ricochet.desktop
+          appstreamcli validate --no-net packaging/linux/live.omb.Ricochet.metainfo.xml
+
+      - name: Package
+        id: package
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          NAME="ricochet-${VERSION}-linux-x86_64"
+          mkdir -p "dist/${NAME}"
+          cp target/release/ricochet "dist/${NAME}/ricochet"
+          strip "dist/${NAME}/ricochet"
+          cp packaging/linux/live.omb.Ricochet.desktop \
+             packaging/linux/live.omb.Ricochet.svg \
+             packaging/linux/live.omb.Ricochet-256.png \
+             packaging/linux/live.omb.Ricochet.metainfo.xml \
+             packaging/linux/install-local.sh \
+             LICENSE README.md CHANGELOG.md THIRD_PARTY_NOTICES.md \
+             "dist/${NAME}/"
+          cp LICENSE "dist/${NAME}/LICENSE"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          (cd dist && sha256sum "${NAME}.tar.gz" > SHA256SUMS)
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ steps.package.outputs.name }}.tar.gz
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          cat > /tmp/release-notes.md <<'EOF'
+          **Ricochet ${{ github.ref_name }}** — a free, lightweight sound recorder by [OMB.live](https://omb.live).
+
+          Built for the OMB development toolset and released generously to the community. This release targets Linux x86_64 (Wayland and X11; PipeWire preferred, ALSA fallback).
+
+          ### Highlights
+          - Input selection, gain, curated effects, safety limiter and live waveform
+          - Record, pause, resume, review, in-app playback with seek, and crash-safe recovery
+          - Save as WAV, FLAC, MP3 or Ogg Opus with sensible presets
+
+          ### Download
+          - \`${{ steps.package.outputs.name }}.tar.gz\` — extract, then run \`./ricochet\` or \`./install-local.sh\`
+          - \`SHA256SUMS\` — verify with \`sha256sum -c SHA256SUMS\`
+
+          Runtime libraries: PipeWire (preferred) and ALSA, FLAC, LAME (MP3, LGPL-3.0, dynamically linked) and Opus. See README for package names and build instructions.
+
+          Ricochet is MIT-licensed, © 2026 OMB.live. Third-party licence notices are included in the archive.
+          EOF
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/${{ steps.package.outputs.name }}.tar.gz" \
+            dist/SHA256SUMS \
+            --title "Ricochet ${VERSION}" \
+            --notes-file /tmp/release-notes.md \
+            --verify-tag

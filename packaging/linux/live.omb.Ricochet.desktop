@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Ricochet
+GenericName=Sound Recorder
+Comment=Free, lightweight sound recorder by OMB.live
+Exec=ricochet
+Icon=live.omb.Ricochet
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;
+Keywords=audio;record;recorder;microphone;voice;wav;flac;mp3;opus;
+StartupNotify=true
+StartupWMClass=live.omb.Ricochet
+X-GNOME-UsesNotifications=false

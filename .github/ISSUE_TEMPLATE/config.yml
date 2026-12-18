@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/OMBLive/ricochet/security/advisories/new
+    about: Please report security issues privately, not as public issues.
+  - name: OMB.live
+    url: https://omb.live
+    about: About the organisation behind Ricochet.
