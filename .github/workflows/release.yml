@@ -89,8 +89,8 @@ jobs:
           - Save as WAV, FLAC, MP3 or Ogg Opus with sensible presets
 
           ### Download
-          - \`${{ steps.package.outputs.name }}.tar.gz\` — extract, then run \`./ricochet\` or \`./install-local.sh\`
-          - \`SHA256SUMS\` — verify with \`sha256sum -c SHA256SUMS\`
+          - `${{ steps.package.outputs.name }}.tar.gz` — extract, then run `./ricochet` or `./install-local.sh`
+          - `SHA256SUMS` — verify with `sha256sum -c SHA256SUMS`
 
           Runtime libraries: PipeWire (preferred) and ALSA, plus LAME for MP3 (LGPL-3.0, dynamically linked from the system). The archive bundles the unmodified libFLAC/libogg runtime libraries it was built against so it runs across distributions with different FLAC SONAMEs. See README for package names and build instructions.
 
