@@ -63,10 +63,13 @@ Official builds target **Linux x86_64** (Wayland and X11). Other platforms are w
 The release binary links dynamically against the system PipeWire, ALSA and LAME libraries (libopus is compiled in from its BSD-licensed source). The tarball bundles the unmodified `libFLAC`/`libogg` runtime libraries it was built against in `lib/`, because FLAC's SONAME differs between distributions; Ricochet finds them next to the binary and after `install-local.sh`. On Debian/Ubuntu install the system libraries with:
 
 ```sh
-sudo apt install libpipewire-0.3-0 libasound2t64 libmp3lame0
+# Ubuntu 24.04 and newer:
+sudo apt install libpipewire-0.3-0t64 libasound2t64 libmp3lame0
+# Debian and pre-24.04 Ubuntu use the pre-t64 names:
+# sudo apt install libpipewire-0.3-0 libasound2 libmp3lame0
 ```
 
-(`libasound2t64` is named `libasound2` on older releases, or `libasound2` on non-t64 distributions; package names vary by distribution.) PipeWire is used when available; ALSA is the fallback. No root privileges are needed to run Ricochet.
+Package names vary by distribution and release. PipeWire is used when available; ALSA is the fallback. No root privileges are needed to run Ricochet.
 
 ### Command line
 
